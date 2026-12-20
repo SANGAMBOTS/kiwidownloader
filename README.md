@@ -21,3 +21,9 @@ Use Python 3.11+, FFmpeg and FFprobe on PATH. Deploy the updated KiwiDL API and 
 The owner can manage sudo accounts, maintenance, force join, rate limits, contact links and broadcasts. Broadcasts require a preview and confirmation. Only private users known to this installation are targeted. Use Stop broadcast to stop scheduling further sends. Sudo accounts can view stats and health and moderate ordinary users. Activity counts use the last 24 hours and download days use IST. Direct links are excluded from successful delivery counts. Error history stores the latest 50 error types.
 
 Keep DATA_DIR backed up. Legacy JSON stats and sudo entries are imported on first start. Temporary media needs sufficient disk for three simultaneous jobs. Send only links you are allowed to download.
+
+## Railway standalone service
+
+Deploy this repo from its root with Dockerfile and railway.toml. Leave the start command unset. Set BOT_TOKEN, OWNER_ID (one numeric Telegram user ID), API_BASE and API_KEY for KiwiDL. Run a single replica and disable any other polling instance using this token. Use a persistent volume at /app/data for SQLite with the default data directory.
+
+The container listens on PORT. GET or HEAD /v1/health and /health report readiness based on the polling loop and recent Telegram connectivity. Send /botstatus privately to check your user ID and owner access. Use /setlogger in a private staff group from your personal account, not as an anonymous admin.

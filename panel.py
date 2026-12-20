@@ -77,16 +77,18 @@ class Panel:
     async def panel(self,m,u,op="dashboard",arg="",edit=False):
         uid=u["id"]
         chat=m.chat_id
-        if not privileged(u):
-            return
         if op in ("setlogger","unsetlogger"):
+            if OWNER_ID<=0:
+                return await m.reply_text("Bot owner is not configured. Set numeric OWNER_ID on the bot service.")
             if not owner(uid):
-                return
+                return await m.reply_text("Bot owner only. Send /botstatus privately to check your account.")
             if op=="setlogger" and m.chat.type not in ("group","supergroup"):
                 return await m.reply_text("Run /setlogger inside your private logger group.")
             await m.reply_text("🥝 Activity logging enabled here." if op=="setlogger" else "Logging disabled.")
             self.store.set("logger",chat if op=="setlogger" else "")
             self.log("Logger configured",uid,chat)
+            return
+        if not privileged(u):
             return
         if chat!=uid:
             return await m.reply_text("Open /admin in private chat.")

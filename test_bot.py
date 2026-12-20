@@ -158,3 +158,54 @@ class Tests(unittest.IsolatedAsyncioTestCase):
         self.k.bot.send_document.return_value=Obj(message_id=1,document=Obj(file_id="doc"))
         self.assertEqual(await self.k.deliver(self.s),"document")
         self.k.bot.send_video.assert_not_awaited()
+
+    async def test_worker_health(self):
+        import time
+        app=Obj(running=True,updater=Obj(running=True))
+        k=self.k
+        k.last_ok=None
+        async with await asyncio.start_server(lambda r,w:k.health(app,r,w),"127.0.0.1",0) as server:
+            port=server.sockets[0].getsockname()[1]
+            async with httpx.AsyncClient(base_url=f"http://127.0.0.1:{port}",trust_env=False) as c:
+                self.assertEqual((await c.get("/v1/health")).status_code,503)
+                k.last_ok=time.monotonic()
+                self.assertEqual((await c.get("/v1/health")).json(),{"status":"ok"})
+                self.assertEqual((await c.head("/v1/health")).status_code,200)
+                self.assertEqual((await c.get("/other")).status_code,404)
+                self.assertEqual((await c.post("/health")).status_code,405)
+                app.updater.running=False
+                self.assertEqual((await c.get("/health")).status_code,503)
+                app.updater.running=True
+                k.last_ok-=100
+                self.assertEqual((await c.get("/v1/health")).status_code,503)
+
+    async def test_logger_command(self):
+        k=self.k
+        m=AsyncMock(chat_id=-20,sender_chat=None,text="/setlogger@Kiwi")
+        m.chat.type="supergroup"
+        m.chat.title="Staff"
+        update=Obj(message=m,effective_message=m,effective_user=Obj(id=1,is_bot=False),callback_query=None)
+        with patch("panel.OWNER_ID",0):
+            await k.handle(update,None)
+            self.assertIn("OWNER_ID",m.reply_text.await_args.args[0])
+        with patch("panel.OWNER_ID",2):
+            await k.handle(update,None)
+            self.assertIn("owner only",m.reply_text.await_args.args[0])
+        self.assertFalse(k.store.get("logger"))
+        with patch("panel.OWNER_ID",1):
+            m.sender_chat=Obj(id=-20)
+            update.effective_user.is_bot=True
+            await k.handle(update,None)
+            self.assertIn("personal account",m.reply_text.await_args.args[0])
+            self.assertFalse(k.store.get("logger"))
+            m.sender_chat=None
+            update.effective_user.is_bot=False
+            await k.handle(update,None)
+            self.assertEqual(k.logger_id(),"-20")
+            m.text="/unsetlogger"
+            await k.handle(update,None)
+            self.assertFalse(k.logger_id())
+            m.chat_id=1
+            m.text="/botstatus"
+            await k.handle(update,None)
+            self.assertIn("Access: Owner",m.reply_text.await_args.args[0])

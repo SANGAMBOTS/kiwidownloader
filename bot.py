@@ -4,7 +4,7 @@ from telegram import InlineKeyboardButton as B, InlineKeyboardMarkup as K
 from telegram.ext import ApplicationBuilder, CallbackQueryHandler, MessageHandler, filters, ChatMemberHandler
 from telegram.error import TelegramError
 from api_client import KiwiApiClient
-from config import BOT_TOKEN, DATA_DIR
+from config import BOT_TOKEN, DATA_DIR, TEMP_DIR
 from panel import Panel, privileged, owner
 from delivery import Delivery, button
 from storage import Store
@@ -29,10 +29,76 @@ class Kiwi(Panel,Delivery):
 
     async def start(self,app):
         self.bot=app.bot
+        self.health_server=None
+        self.last_ok=None
+        if os.getenv("BOT_HTTP_ENABLED")=="1":
+            port=int(os.getenv("PORT","8080"))
+            self.health_server=await asyncio.start_server(
+                lambda r,w: self.health(app,r,w), "0.0.0.0", port, limit=8192)
+            print(f"Worker health listening on port {port} at /v1/health",flush=True)
         self.worker=asyncio.create_task(self.logger_worker())
+        print(f"Kiwi Downloader logger-v2 started @{self.bot.username}",flush=True)
         self.log("Bot online")
+        self.monitor=asyncio.create_task(self.heartbeat(app))
+
+    async def health(self,app,reader,writer):
+        try:
+            raw=await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"),5)
+            method,path,_=raw.split(b"\r\n",1)[0].split()
+            if path.partition(b"?")[0] not in (b"/v1/health",b"/health"):
+                status,body="404 Not Found",b"{}"
+            elif method not in (b"GET",b"HEAD"):
+                status,body="405 Method Not Allowed",b"{}"
+            elif (app.running and app.updater.running and self.last_ok is not None
+                  and time.monotonic()-self.last_ok<90):
+                status,body="200 OK",b'{"status":"ok"}'
+            else:
+                status,body="503 Service Unavailable",b'{"status":"not_ready"}'
+            headers=(f"HTTP/1.1 {status}\r\nContent-Type: application/json\r\n"
+                     f"Content-Length: {len(body)}\r\nCache-Control: no-store\r\n"
+                     "Connection: close\r\n\r\n")
+            writer.write(headers.encode()+(b"" if method==b"HEAD" else body))
+            await writer.drain()
+        except (TimeoutError,ConnectionError,ValueError,asyncio.IncompleteReadError,asyncio.LimitOverrunError):
+            pass
+        finally:
+            writer.close()
+
+    async def heartbeat(self,app):
+        while True:
+            if app.running and app.updater.running:
+                try:
+                    await self.bot.get_me()
+                    self.last_ok=time.monotonic()
+                    (TEMP_DIR / ".bot-ready").touch()
+                except (TelegramError,OSError) as e:
+                    self.store.error(type(e).__name__)
+            await asyncio.sleep(30 if self.last_ok is not None else 2)
+
+    async def search_song(self,query):
+        proc=await asyncio.create_subprocess_exec(
+            "yt-dlp","--ignore-config","--flat-playlist","--print","id",
+            "ytsearch1:"+query[:180],stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.DEVNULL)
+        try:
+            raw,_=await asyncio.wait_for(proc.communicate(),25)
+            import re
+            vid=raw.decode().strip()
+            if not re.fullmatch(r"[A-Za-z0-9_-]{11}",vid):
+                raise ValueError()
+            return "https://www.youtube.com/watch?v="+vid
+        finally:
+            if proc.returncode is None:
+                proc.kill()
+                await proc.wait()
 
     async def stop(self,app):
+        if self.health_server:
+            self.health_server.close()
+            await self.health_server.wait_closed()
+        self.monitor.cancel()
+        await asyncio.gather(self.monitor,return_exceptions=True)
+        (TEMP_DIR / ".bot-ready").unlink(missing_ok=True)
         pending=list(self.tasks.values())+([self.cast] if self.cast else [])
         for task in pending:
             task.cancel()
@@ -93,6 +159,8 @@ class Kiwi(Panel,Delivery):
             self.log(event,u["id"],s["chat"],source+" · "+s["kind"]+" · "+s["q"])
         try:
             async with self.slots:
+                if s.get("query"):
+                    s["url"]=await self.search_song(s["query"])
                 record("Started")
                 await self.status(s,tr(u,"loading"))
                 result=await (self.tool(s) if s["kind"] in TOOLS else self.deliver(s))
@@ -111,12 +179,12 @@ class Kiwi(Panel,Delivery):
             record("Failed · "+type(e).__name__)
             await self.status(s,tr(u,"failed"),[[button(s,"retry"),button(s,"delete")]])
 
-    async def queue(self,m,u,url,kind="video",mode=None,span=None,q=None,reuse=None):
+    async def queue(self,m,u,url,kind="video",mode=None,span=None,q=None,reuse=None,query=None):
         uid=u["id"]
         if len(self.tasks)>=30 or sum(self.sessions[k]["u"]["id"]==uid for k in self.tasks)>=5:
             return await m.reply_text(tr(u,"limit"))
         key=secrets.token_hex(7)
-        s=dict(u=u,chat=m.chat_id,url=url,kind=kind,mode=mode or ("file" if u["original"] else "media"),span=span,q=q or u["quality"],reuse=reuse,key=key,ids=[],expires=time.time()+3600)
+        s=dict(query=query,u=u,chat=m.chat_id,url=url,kind=kind,mode=mode or ("file" if u["original"] else "media"),span=span,q=q or u["quality"],reuse=reuse,key=key,ids=[],expires=time.time()+3600)
         self.sessions[key]=s
         if not q and s["q"]=="auto" and kind=="video" and platform(url)=="YouTube" and "/shorts/" not in url:
             choices=[B(x,callback_data="pick:"+key+":"+x) for x in ("best",*QUALITY[1:])]
@@ -152,25 +220,30 @@ class Kiwi(Panel,Delivery):
             await self.queue(m,u,s["url"],op)
         elif op in ("file","split","retry","pick"):
             mode=s["mode"] if op in ("pick","retry") else op
-            await self.queue(m,u,s["url"],s["kind"],mode,s["span"],arg if op=="pick" and arg in QUALITY else s["q"],s.get("reuse") if op=="split" else None)
+            await self.queue(m,u,s["url"],s["kind"],mode,s["span"],arg if op=="pick" and arg in QUALITY else s["q"],s.get("reuse") if op=="split" else None,query=s.get("query") if op=="retry" else None)
 
     async def handle(self,update,context):
         m=update.effective_message
         actor=update.effective_user
         cb=update.callback_query
-        if not m or not actor or actor.is_bot or (not cb and not update.message):
+        if not m or (not cb and not update.message):
             return
-        uid=actor.id
         chat=m.chat_id
         if cb:
             with suppress(TelegramError):
                 await cb.answer()
         text=(m.text or m.caption or "").strip() if not cb else ""
-        first,_,arg=text.partition(" ")
+        parts=text.split(maxsplit=1)
+        first,arg=(parts+["",""])[:2]
         cmd,_,target=first[1:].partition("@") if text.startswith("/") else ("","","")
         cmd=cmd.lower()
         if target and target.lower()!=self.bot.username.lower():
             return
+        if not cb and m.sender_chat is not None and chat<0 and cmd in ("setlogger","unsetlogger"):
+            return await m.reply_text("Send this command from your personal account. Anonymous admins and channels cannot configure logging.")
+        if not actor or actor.is_bot:
+            return
+        uid=actor.id
         if str(chat)==self.logger_id() and cmd not in ("setlogger","unsetlogger"):
             return
         if chat!=uid and not (cmd or cb or links(text) or uid in self.prompts):
@@ -192,6 +265,12 @@ class Kiwi(Panel,Delivery):
             return await m.reply_text(tr(u,"cancelled"))
         if op in ("cancel","delete"):
             return await self.action(m,u,op,key,value)
+        if cmd=="botstatus" and chat==uid:
+            import panel
+            access="Owner" if owner(uid) else "Not owner" if panel.OWNER_ID>0 else "OWNER_ID missing or invalid"
+            return await m.reply_text(f"Kiwi Downloader ? logger-v2\nYour Telegram ID: {uid}\nAccess: {access}")
+        if cmd in ("setlogger","unsetlogger") and owner(uid):
+            return await self.panel(m,u,cmd)
         if not privileged(u):
             if self.store.get("maintenance")=="1":
                 return await m.reply_text(tr(u,"maintenance"))
@@ -206,6 +285,8 @@ class Kiwi(Panel,Delivery):
                     await m.reply_text(tr(u,"limit"))
                 return
             self.rate[uid]=recent+[now]
+            if cmd in ("setlogger","unsetlogger"):
+                return await self.panel(m,u,cmd)
             channel=self.store.get("channel")
             if channel:
                 joined=False
@@ -263,6 +344,8 @@ class Kiwi(Panel,Delivery):
             self.log("Command",uid,chat,cmd)
             return await self.menu(m,u,cmd)
         urls=links(text)
+        if not urls and first.split("@")[0].lower()=="/song" and arg.strip() and "://" not in arg:
+            return await self.queue(m,u,"https://www.youtube.com/","audio",query=arg.strip())
         if not urls and cmd and m.reply_to_message:
             urls=links(m.reply_to_message.text or m.reply_to_message.caption or "")
         if not urls:
@@ -290,6 +373,7 @@ class Kiwi(Panel,Delivery):
 
     async def error(self,update,context):
         name=type(context.error).__name__
+        print(f"Telegram update failed: {name}",flush=True)
         self.store.error(name)
         self.log("Update failed",detail=name)
 
